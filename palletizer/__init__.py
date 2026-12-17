@@ -1,0 +1,1 @@
+"""Adaptive robotic palletizer project"""

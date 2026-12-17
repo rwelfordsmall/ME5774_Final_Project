@@ -1,0 +1,417 @@
+% =============================================================================
+% ME 5774: Machine Learning for Mechanical Engineers — Final Project Report
+% =============================================================================
+\documentclass[conference,10pt]{IEEEtran}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage[caption=false,font=footnotesize]{subfig}
+\usepackage{cite}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+
+\newcommand{\ColabURL}{https://colab.research.google.com/github/rwelfordsmall/ME5774_Final_Project/blob/main/colab/adaptive_palletizer_walkthrough.ipynb}
+\newcommand{\GitHubURL}{https://github.com/rwelfordsmall/ME5774_Final_Project}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\pagestyle{plain}
+
+\begin{document}
+
+\title{Adaptive Robotic Palletizing with Optimization and Reinforcement Learning}
+
+\author{%
+  \IEEEauthorblockN{Riley Welford-Small}%
+  \IEEEauthorblockA{Department of Mechanical Engineering\\
+  ME 5774: Machine Learning for Mechanical Engineers --- Fall 2026}%
+}
+
+\maketitle
+\thispagestyle{plain}
+
+% =============================================================================
+% ABSTRACT
+% =============================================================================
+\begin{abstract}
+Industrial collaborative palletizers are typically programmed with a teach pendant to repeat one fixed layout for a single box size. That approach breaks down in mixed-case fulfillment, where varied box sizes arrive in unknown order and shipping manifests can contain errors. Inspired by MathWorks and Universal Robots Challenge~\#254~\cite{mathworks254}, this project builds a Python and MuJoCo simulation of a UR10e arm. The cell senses incoming boxes with a noisy overhead depth camera and a scale, plans placements on a $120 \times 80\text{ cm}$ Euro pallet under support, balance, and arm-clearance constraints, and monitors its joints for wear. Four planner families are compared under shared constraints: offline full-manifest optimizers, real-time rule baselines, a 2-step heuristic beam search, and a MaskablePPO reinforcement learning (RL) agent. Offline interlocked layers reached $95.3\%$ of the nominal $1.20\text{ m}$ volume ($85.4\%$ over the actual $1.34\text{ m}$ stack height). In real time, network structure mattered far more than parameter count. Two fully connected attempts ($739\text{k}$ total parameters, $377\text{k}$ in the actor) lost to the simple rules. By contrast, a $59\text{k}$-parameter Transformer ($58{,}674$ parameters) with shared weights and self-attention beat a 2-step heuristic beam search on 30 held-out orders. It reached $63.9\%$ fill on the UR10e ($+8.0$ percentage points over beam) and $74.7\%$ on a reach-free gantry ($+11.5$ points). Given the same right-aligned candidate anchors, the Flat rule ties RL on fill, but RL cuts single-box towers roughly in half and more than doubles Flat's upper-half seam bridging ($36.7\%$--$40.0\%$). Comparing the UR10e against the gantry shows a $10.8$-point reach penalty to fill. Dynamic MuJoCo shake tests across 150 stacks show that geometric bridging triples first-box survival acceleration ($0.28\,g$ vs.\ $0.09$--$0.10\,g$ for Flat). Finally, a closed-loop predictive maintenance module estimates joint wear to $0.09$--$0.11$ MAE and automatically slows worn robots before failure.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Adaptive robotic palletizing, online 3D bin packing, reinforcement learning, MaskablePPO, Transformer, MuJoCo, UR10e, predictive maintenance.
+\end{IEEEkeywords}
+
+% =============================================================================
+% I. PROBLEM STATEMENT
+% =============================================================================
+\section{Problem Statement}
+
+\subsection{Background and Motivation}
+Collaborative robots (cobots) such as the Universal Robots UR10e are commonly used for end-of-line palletizing where cartons are stacked onto shipping pallets. Most industrial cells handle a single carton SKU and repeat one fixed layout. In mixed-case fulfillment, boxes of different sizes arrive on a conveyor in unknown order, or shipping manifests can have mislabeled dimensions or missing items.
+
+Simple real-time rules, such as placing each box in the lowest open corner, perform poorly here. Putting different box heights side by side leads to uneven steps across the stack. Once the top surface breaks into narrow pockets, new boxes can only fit directly on top of a single matching, or smaller, footprint of boxes below. That produces freestanding columns (``towers'') that trap empty space and tip easily before stretch-wrapping. A physical 6-DOF arm also faces tight reach and forearm-clearance limits around tall stacks, while vision sensors add measurement noise.
+
+\subsection{Problem Definition}
+This project builds and benchmarks an adaptive robotic palletizing system with three goals. First and foremost, it aims to maximize pallet volume utilization while encouraging seam bridging (overlapping boxes spanning at least two supporting boxes below) to cut down on unstable single-box towers. Second, it plans and executes placements from noisy simulated depth cameras and a scale instead of ground-truth dimensions. Third, it measures the fill penalty imposed by the UR10e's nominal $1.30\text{ m}$ reach (which narrows down to a $1.20\text{ m}$ horizontal tool-down dome under vertical suction picking, making it hard to clear tall stacks or reach far placements) relative to an unconstrained top-down gantry.
+
+Every planner operates under the same six physical and operational constraints. Boxes pack onto a $120 \times 80\text{ cm}$ Euro pallet tracked on a $1\text{ cm}$ heightmap ($120 \times 80$ grid). Each placement reserves a $1\text{ cm}$ clearance gap to absorb sensing and motion error~\cite{verma2020generalized}. Stacks target a $1.20\text{ m}$ height cap, followed by a $0.15\text{ m}$ penalized soft margin up to a $1.35\text{ m}$ hard ceiling. Every box needs at least $80\%$ base support (counting inter-box gaps $\le 2\text{ cm}$ as ignored) plus a balance check requiring support on both sides of its center along the $x$- and $y$- axes. On the UR10e, a precomputed $5\text{ cm}$ arm-clearance map checks that the wrist, forearm, and elbow stay at least $3\text{ cm}$ clear of nearby stacks over the final $30\text{ cm}$ vertical descent at fixed wrist yaw. That map does not check the arm's approach path or the carried box's volume. Finally, the real-time conveyor includes four set-aside buffer tables ($K=4$, following~\cite{puche2022buffer}), a 3-box upstream preview, and zero rejected boxes. Once no available box legally fits, the pallet closes.
+
+Pallet quality is judged with five primary metrics. \emph{Volume utilization} is total packed box volume divided by the nominal $1.20\text{ m}$ pallet volume. Because stacks can enter the $0.15\text{ m}$ overflow zone, mean stack height and actual-height fill (packed volume divided by $1.20 \times 0.80 \times \text{height}$) are also reported. \emph{Bridged share} is the fraction of stacked boxes resting on $\ge 2$ boxes with $\ge 15\%$ of their area off the primary support. \emph{Tower share} is the fraction resting on a single equal-sized box. The \emph{upper-half ($z \ge 0.60\text{ m}$) bridging and tower shares} (where $z$ is height above the pallet deck) are also tracked.
+
+\subsection{Simulation and Sensing Setup}
+The palletizing cell is built in Python and MuJoCo~\cite{todorov2012mujoco} (Fig.~\ref{fig:cell}). One shared controller drives three interchangeable setups: a fast noiseless simulator, a full-physics UR10e simulator, and a top-down gantry simulator. The fast simulator uses instant geometric placement for RL training and 30-order benchmarks. The full-physics UR10e setup runs rigid-body MuJoCo with damped-least-squares inverse kinematics (IK) and a simulated suction gripper (modeled as a weld constraint) with gravity compensation for the box's weight. The arm travels along safe-height arcs and lowers boxes at half speed to cut down on servo lag. Contacts are checked every 10th physics step ($20\text{ ms}$) for overlaps above $0.5\text{ mm}$, and placement error is measured in horizontal $(x, y)$. The gantry setup enforces the same pallet constraints without arm-reach limits, isolating the fill cost of the UR10e workspace.
+
+To keep headless physics responsive on tall stacks, settled boxes lock in place as static bodies. A single dynamic body is resized and reused whenever a box is weighed or carried. In the full-physics simulator, the planner never sees ground-truth geometry during pick up. An overhead depth camera estimates the incoming box's length, width, and yaw via OpenCV minimum-area rectangles ($\sigma = 1.5\text{ mm}$ depth noise, with $5\text{ mm}$ pixel rounding on $7\%$ of edges). A touch scale weighs each box ($\sigma = 0.05\text{ kg}$). After each placement, a second pallet depth camera re-measures the pallet heightmap. A two-stage conditional median filter ($5 \times 5$ falling back to $3 \times 3$ or raw values near steps over a $1\text{ cm}$ edge threshold) smooths out sensor noise without blurring inside corners. The controller also tracks where earlier boxes and their clearance margins sit, combining that memory with the live camera scan. The 3-box conveyor peek applies a discrete 3-point $(l, w)$ error model at the camera's measured rates ($0$, $-1\text{ mm}$, or $-5\text{ mm}$ at $82\%$, $11\%$, and $7\%$), while the box height $h$ stays exact.
+
+\begin{figure}[!t]
+  \centering
+  \includegraphics[width=0.95\columnwidth]{figures/cell.png}
+  \caption{Simulated UR10e robotic palletizing cell in MuJoCo, showing the Euro pallet, pick station, conveyor stream, and four set-aside buffer tables.}
+  \label{fig:cell}
+\end{figure}
+
+\subsection{Dataset Description}
+Early tests with continuous random carton sizes stalled near $40\%$--$50\%$ fill because arbitrary footprints do not tile a $120 \times 80\text{ cm}$ grid and irregular heights break flat layers into towers~\cite{zhao2022pct}. Moving from continuous random boxes to the modular catalog raised the UR10e real-time fill by $+11.5$ to $+23.8$ percentage points across every tested method.
+
+The catalog holds 45 modular carton types built from 9 footprints inspired by ISO 3394~\cite{iso3394} (each reduced by $1\text{ cm}$ for clearance). RL trains on 7 footprints ($40\times30$, $30\times30$, $30\times20$, $20\times20$, $20\times15$, $20\times10$, and $15\times10\text{ cm}$) and holds out 2 footprints ($40\times20$ and $30\times15\text{ cm}$) to test generalization on unseen sizes. It should be noted that $30\times30$ and $30\times15\text{ cm}$ are not standard ISO 3394 footprints, although this was not caught until after training. These footprints are crossed with 5 modular heights ($10, 15, 20, 25, 30\text{ cm}$) and densities of $200$--$800\text{ kg/m}^3$ (resulting in masses of $0.25$--$12.0\text{ kg}$, capped at $12.0\text{ kg}$ to accommodate the UR10e's $12.5\text{ kg}$ payload limit). Table~\ref{tab:protocols} summarizes the five evaluation protocols used in this study.
+
+\begin{table*}[!t]
+  \centering
+  \caption{Dataset Splits and Evaluation Protocols Across All Experiments}
+  \label{tab:protocols}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{l l l Y}
+    \toprule
+    \textbf{Experiment} & \textbf{Simulator} & \textbf{Orders / Size} & \textbf{Box Mix \& Purpose} \\
+    \midrule
+    Offline upper bound & Fast sim & $5 \times 250$ boxes & All 9 modular footprints; full box list known; also tested at 10\% and 30\% mislabels. \\
+    Real-time benchmark & Fast sim & $30 \times 220$ / $30 \times 300$ & 7 trained sizes (220 boxes), 2 held-out unseen sizes (220), and continuous random sizes (300 boxes, $K=4$). \\
+    Full-physics validation & MuJoCo UR10e & $3 \times 180$ boxes & All 9 footprints with noisy depth cameras, scale, IK, and collision checks ($1.2\text{ m}$ cap). \\
+    Dynamic shake stability & MuJoCo free-body & $15 \times 5 \times 2 = 150$ stacks & 7-size stacks shaken laterally $0 \to 0.50\,g$ over $5\text{ s}$ ($\mu = 0.50$ cardboard). \\
+    Predictive maintenance & MuJoCo UR10e & 10 lifetimes $\times 80$ cycles & 7 training robots, 3 held-out test robots ($0.8\text{ m}$ cap, $K=0$ greedy); progressive shoulder/elbow wear. \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+% =============================================================================
+% II. MACHINE LEARNING METHODS
+% =============================================================================
+\section{Machine Learning Methods}
+
+\subsection{Planner Families and Design Trade-Offs}
+Four planner families are compared under shared pallet and arm checks (Table~\ref{tab:families}).
+
+Offline planners see the full box list in advance. This family includes greedy sorts (arrival order, planar density, weight, and volume), Simulated Annealing (SA), a Genetic Algorithm (GA), and a custom mixed-height interlocked layer builder inspired by the staggered-layer stability idea in~\cite{lee2021intelligent}. That layer builder groups equal-height boxes into flat layers and shifts consecutive layers across seams so they lock together.
+
+Real-time rule baselines see only the station box and $K=4$ buffer tables. \emph{Flat} picks the lowest valid spot and favors tops level with neighbors (similar to flush-border scoring in~\cite{verma2020generalized}). \emph{Interlock} prefers spots bridging at least two boxes below. \emph{Brick} adds staggered half-box anchors along placed edges so matching boxes can straddle seams instead of forming columns. By default, these rules only check bottom-left corner anchors, whereas RL and beam search also check right-aligned anchors flush with far walls and opposing box faces. Every rule is tested both with default anchors and with RL's right-aligned anchors.
+
+Because RL gets a 3-box preview, a non-RL 2-step heuristic beam search serves as a lookahead control. It uses beam width $B=4$ (keeping the top 4 partial sequences), depth $D=2$ (two steps ahead), and no value network, while sharing RL's preview and candidate list. At each node, it expands the top 4 brick-priority candidates and subtracts a $-0.05$ dead-end penalty if no box fits (RL-guided beam variants expand the top 3 policy candidates per node). Comparing 1-step RL against this control separates learned multi-layer value from short lookahead. Finally, the MaskablePPO Transformer learns a stacking policy by trial and error, drawing on candidate-set attention~\cite{zhao2022pct,xiong2024gopt} and action masking~\cite{zhao2021constrained,schulman2017ppo,huang2022masking}.
+
+\begin{table*}[!t]
+  \centering
+  \caption{Comparison of the Four Planner Families Evaluated Under Shared Pallet and Arm Constraints}
+  \label{tab:families}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{l l l Y}
+    \toprule
+    \textbf{Method Family} & \textbf{Available Information} & \textbf{Algorithms} & \textbf{Role and Key Trade-Off} \\
+    \midrule
+    Offline Planners & Full box list ($5\times250$) & Interlocked layers (inspired by~\cite{lee2021intelligent}), GA, SA & Upper bound ($95.3\%$ nominal fill, $85.4\%$ actual-height fill, $0.9\%$ towers). \\
+    Real-Time Rules & Station + 4 buffer & Flat, Brick, Interlock, Greedy & Simple heuristics; tested with both default and right-aligned anchors. \\
+    2-Step Beam & Buffer + 3 preview & Heuristic ($B=4, D=2$, no value net) \& RL beam & Non-RL lookahead control sharing RL's exact 3-box preview. \\
+    Transformer RL & Heightmap + buffer + preview & MaskablePPO~\cite{zhao2021constrained,schulman2017ppo,huang2022masking} & Learns dense packing and upper-half bridging without tree search. \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\subsection{Constrained MDP Formulation and MaskablePPO}
+Because support, balance, height limits, and arm clearance are discrete yes/no checks, standard gradient descent cannot optimize coordinates directly. Instead, online palletizing is framed as a Constrained Markov Decision Process (MDP)~\cite{zhao2021constrained}.
+
+At step $t$, the state $s_t$ holds a $5\text{ cm}$ pooled heightmap (max and average height channels, $2 \times 24 \times 16$, following~\cite{verma2020generalized}), the next 3 conveyor box dimensions ($3 \times 3$), and up to $N = 64$ valid candidate placements across available boxes in the lowest 3 height bands (corner, right-aligned, and brick anchors). Each candidate has 21 geometric features. Action $a_t \in \{1, \dots, 64\}$ selects one candidate, choosing the box (station or buffer), grid location $(i, j)$, and $0^\circ / 90^\circ$ rotation. Binary mask $M(s_t) \in \{0, 1\}^{64}$ marks which slots pass every geometric and UR10e check. Training finds policy weights $\theta$ that maximize expected discounted reward $J(\theta) = \mathbb{E}[\sum_t \gamma^t r_t]$, where $r_t$ is the step-$t$ reward and $\gamma = 0.998$ is the discount factor linking early moves to final fill across $52$--$118$ box episodes.
+
+The agent trains with MaskablePPO~\cite{schulman2017ppo,huang2022masking} using the clipped surrogate objective in~\eqref{eq:ppo}:
+\begin{equation}
+  \begin{aligned}
+    L^{\text{CLIP}}(\theta) = \mathbb{E}_t \Big[ \min\big(&\rho_t(\theta)\,\hat{A}_t, \\
+    &\operatorname{clip}(\rho_t(\theta),\, 1-\varepsilon,\, 1+\varepsilon)\,\hat{A}_t \big) \Big],
+  \end{aligned}
+  \label{eq:ppo}
+\end{equation}
+where $\theta$ holds the policy weights and $\mathbb{E}_t[\cdot]$ averages over rollout steps $t$. The ratio $\rho_t(\theta) = \pi_\theta(a_t \mid s_t) / \pi_{\theta_{\text{old}}}(a_t \mid s_t)$ compares the updated policy $\pi_\theta$ against the previous policy $\pi_{\theta_{\text{old}}}$ for taking action $a_t$ in state $s_t$. The advantage estimate $\hat{A}_t$ (using discount $\gamma = 0.998$ and GAE smoothing $\lambda = 0.95$) measures how much better $a_t$ performed than the critic expected. The $\operatorname{clip}(\cdot)$ term bounds $\rho_t(\theta)$ to $[1-\varepsilon, 1+\varepsilon]$ ($\varepsilon = 0.2$) so single updates cannot swing action probabilities too far.
+
+Invalid candidate scores are masked before action selection rather than discouraged through failure penalties~\cite{huang2022masking}:
+\begin{equation}
+  \begin{aligned}
+    \pi_\theta(a_i \mid s_t) &= \operatorname{softmax}(\tilde{\mathbf{z}})_i, \\
+    \tilde{z}_i &= \begin{cases} z_i, & m_i = 1\text{ (valid)}, \\ -\infty, & m_i = 0\text{ (invalid)}. \end{cases}
+  \end{aligned}
+  \label{eq:mask}
+\end{equation}
+Here $a_i$ is candidate $i$, $z_i$ is its raw network score (logit), and $m_i \in \{0, 1\}$ is its mask bit in $M(s_t)$. Setting invalid entries of the masked logit vector $\tilde{\mathbf{z}}$ to $-\infty$ forces $\operatorname{softmax}(\tilde{\mathbf{z}})_i$ to assign zero probability to illegal moves.
+
+\subsection{Policy Network Architecture and Three RL Design Iterations}
+Reaching an RL policy competitive with simple rules took three iterations and showed that network structure mattered far more than parameter count.
+
+\emph{Attempt 1 (Flat-start MLP).} On an earlier $0.8\text{ m}$ continuous-random setup (averaged over $K \in \{0, 1, 2, 4\}$), I initialized slot 0 to Flat and added tower penalties. After $1.5\text{M}$ steps, PPO drifted below Flat on fill ($40\%$ vs.\ $50\%$) while cutting towers ($14\%$ vs.\ $34\%$).
+
+\emph{Attempt 2 ($739\text{k}$-parameter Brick-start MLP).} Switching to brick anchors, I trained a fully connected network ($738{,}625$ total parameters: $377{,}408$ actor, $361{,}217$ critic) for $1.5\text{M}$ steps. Simple rules beat it at every checkpoint. A standard dense layer assigns fixed weights to each slot $k$, even though slot $k$ holds a different box, position, and rotation every turn.
+
+\emph{Attempt 3 ($59\text{k}$-parameter Transformer scorer).} Inspired by candidate-set attention in~\cite{zhao2022pct,xiong2024gopt}, I replaced the unshared layer with a four-stage set network ($58{,}674$ parameters: $12.6\times$ smaller overall and $8.0\times$ smaller in the actor than Attempt 2). First, a 2-layer CNN ($16 \to 32$ filters with global average pooling) condenses the $2 \times 24 \times 16$ heightmap into 32 features, and a linear layer encodes the 3-box preview into 16 features. Second, that 48-feature pallet summary joins each candidate's 21 geometric features (size, position, height, volume, flush fit, bridging, spire height, trapped air, wall contact, narrow gaps, plateau area, arm shadow, and overflow) inside a shared 2-layer \texttt{Tanh} MLP ($69 \to 64 \to 64$), making slot order irrelevant. Third, one Transformer encoder layer (width $64$, 4 heads, feedforward width $128$, no dropout) lets valid candidates compare in parallel while masking empty slots. Finally, a shared linear head outputs each logit $z_i$ (masked via~\eqref{eq:mask}), while a critic head pools the global summary with the mean and max of valid candidate embeddings ($176 \to 64 \to 1$) to estimate remaining return $V_\phi(s_t)$ (with critic weights $\phi$).
+
+Trained from scratch for a $450\text{k}$-step target ($451{,}584$ actual steps across 14 CPU environments), this $59\text{k}$ Transformer beat 2-step heuristic beam and tied the best rule's fill with far fewer towers. The gantry model uses the same setup without arm-clearance checks or the arm-shadow term.
+
+\subsection{Volume-Scaled Reward Function}
+Building on the standard fractional-volume step reward $\Delta V / V_{\text{pal}}$~\cite{zhao2021constrained,zhao2022pct,xiong2024gopt}, this project adds volume-scaled structural terms in~\eqref{eq:reward} so the agent interlocks boxes without sacrificing fill:
+\begin{equation}
+  \begin{aligned}
+    r_t ={}& \frac{\Delta V}{V_{\text{pal}}}\Big(1 + w_b \tilde{B} - w_s \tilde{U} - w_o O + w_e \tilde{E} + w_p P\Big) \\
+           &- w_t \frac{V_{\text{trap}}}{V_{\text{pal}}} - w_{sl} S_{\text{sliv}} - w_{sh} S_{\text{arm}} - w_r \Delta\!\left(\frac{\sigma_h}{H}\right).
+  \end{aligned}
+  \label{eq:reward}
+\end{equation}
+Here $r_t$ is the step-$t$ reward, $\Delta V$ is the placed box's volume, and $V_{\text{pal}}$ is the nominal $1.20\text{ m}$ pallet volume (if all weights $w_{(\cdot)}$ are zero, summed episode reward equals nominal fill). Inside the bracket, $\tilde{B}$ rewards height-weighted bridging ($\ge 15\%$ area off the primary box), $\tilde{U}$ penalizes tall unbridged spires, $O$ is the box fraction in the $0.15\text{ m}$ soft margin above $1.20\text{ m}$, $\tilde{E}$ rewards low-layer wall contact, and $P$ rewards flat plateau area. The additive terms subtract trapped air volume $V_{\text{trap}}$, unfillable $<10\text{ cm}$ side gaps $S_{\text{sliv}}$, front-wall arm-blocking moves $S_{\text{arm}}$, and any increase in top-surface roughness $\Delta(\sigma_h / H) = (\sigma_{\text{after}} - \sigma_{\text{before}}) / H$, where $\sigma_h$ is the heightmap standard deviation before or after placement and $H = 1.20\text{ m}$ is target height. All nine weights ($w_b, w_s, w_o, w_e, w_p, w_t, w_{sl}, w_{sh}, w_r$) and PPO settings appear in Table~\ref{tab:hyperparams}.
+
+\begin{table*}[!t]
+  \centering
+  \caption{MaskablePPO Training Settings and Reward Weights for Shipped UR10e and Gantry Models}
+  \label{tab:hyperparams}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{l l @{\hspace{2em}} l Y}
+    \toprule
+    \textbf{PPO Setting} & \textbf{Value} & \textbf{Reward Weight} & \textbf{Value (Role)} \\
+    \midrule
+    Optimizer / learning rate & Adam / $3\times 10^{-4}$ & $w_b$ (seam bridging $\tilde{B}$) & $0.55$ \\
+    Rollout / batch / epochs & $256$ / $512$ / $10$ & $w_s$ (unbridged spire $\tilde{U}$) & $0.45$ \\
+    Target timesteps & $450\text{k}$ ($451{,}584$ actual) & $w_o$ (height overflow $O$) & $1.80$ \\
+    Clip range $\varepsilon$ / GAE $\lambda$ & $0.2$ / $0.95$ & $w_e$ / $w_p$ (wall $\tilde{E}$ / plateau $P$) & $0.25$ / $0.25$ \\
+    Discount $\gamma$ / entropy coef. & $0.998$ / $0.003$ & $w_t$ (trapped air $V_{\text{trap}}$) & $0.50$ \\
+    Value coef. / max grad norm & $0.5$ / $0.5$ & $w_r$ (roughness $\Delta(\sigma_h/H)$) & $0.10$ \\
+    Parameters / preview / seed & $58{,}674$ / $3$ boxes / $0$ & $w_{sl}$ / $w_{sh}$ (gap / arm shadow) & $0.08$ / $0.03$ \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\subsection{Closed-Loop Predictive Maintenance (Classical ML)}
+To cover the health-monitoring part of Challenge~\#254~\cite{mathworks254}, progressive joint damping and friction wear ($w \in [0, 1]$, from $0$ healthy to $1$ failed) is injected into the UR10e shoulder and elbow joints across 10 simulated lifetimes. Each lifetime runs 80 full-physics cycles on a $0.8\text{ m}$ pallet with $K=0$ greedy placement (7 training robots, 3 held-out test robots). Each cycle logs 18 features: 6 joint torque RMS values, 6 tracking-error RMS values, 2 shoulder/elbow peak torques, 2 motor temperature rises (exponentially averaged over cycles seen so far), cycle duration, and box payload. The 15 of 800 cycles containing a collision are dropped because a real robot would fault and collision spikes are not joint wear.
+
+Two classical ML models monitor joint health. First, a supervised Gradient Boosting regressor fits sequential decision trees to predict wear $w \in [0, 1]$, with each tree correcting earlier errors for smooth predictions. Second, an unsupervised anomaly detector fits a linear baseline on healthy early-life cycles to remove normal payload and cycle-duration effects from shoulder and elbow signals. The residual feature vector $\mathbf{x}$ is scored by \texttt{EllipticEnvelope}, returning negative squared Mahalanobis distance $-d_M^2 = -(\mathbf{x} - \boldsymbol{\mu})^T \boldsymbol{\Sigma}^{-1} (\mathbf{x} - \boldsymbol{\mu})$, where $\boldsymbol{\mu}$ is the healthy residual mean, $\boldsymbol{\Sigma}$ is the robust sensor covariance matrix, and $(\cdot)^T$ is transpose. More negative scores signal larger departures from healthy behavior. A 5-cycle median filter smooths noisy spikes, and warnings fire below the 1st-percentile training threshold. In closed-loop runs, only Gradient Boosting triggers speed derating: once its 5-cycle mean wear estimate reaches $w \ge 0.7$ after a 5-cycle warm-up, the UR10e joint speed limit drops from $2.0$ to $1.2\text{ rad/s}$.
+
+% =============================================================================
+% III. RESULTS AND DISCUSSION
+% =============================================================================
+\section{Results and Discussion}
+
+\subsection{Offline Upper Bound and Manifest Error Re-Planning}
+Before testing real-time planners, Table~\ref{tab:offline} benchmarks offline planners on 5 full 250-box manifests (all 9 modular footprints) to establish an upper bound. Because modular footprints tile the Euro pallet cleanly, GA, the plain layer builder, and interlocked layers all reach $95.1\%$--$95.3\%$ of the nominal $1.20\text{ m}$ volume. Since those stacks extend into the $0.15\text{ m}$ soft margin ($1.32$--$1.35\text{ m}$ mean height), actual-height fill is roughly 10 points lower: $85.4\%$ for interlocked layers at $1.34\text{ m}$ and $86.5\%$ for plain layers at $1.32\text{ m}$. Plain order searches and un-interlocked layers stack matching boxes straight up into columns ($43.8\%$--$62.0\%$ towers). By contrast, interlocked layers hold towers to $0.9\%$ and reach $86.4\%$ bridging.
+
+Manifest errors were also tested in the fast noiseless simulator by changing $10\%$ or $30\%$ of arriving box dimensions by $\pm 0$--$15\%$ (rounded to whole cm). When an arriving box disagrees with the manifest, the controller either shifts it into a nearby local repair spot or triggers a full re-plan so every placement stays legal. At $30\%$ mislabels, interlocked layers average $14.0$ local repairs and $7.4$ re-plans, keeping $80.8\%$ nominal fill compared with $76.2\%$ for GA and $70.5\%$ for greedy-volume.
+
+\begin{table*}[!t]
+  \centering
+  \caption{Offline Layout Planners on 5 Full 250-Box Manifests (Fast Simulator, UR10e Reach, $1.20\text{ m}+0.15\text{ m}$ Cap)}
+  \label{tab:offline}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{Y r r r r r r}
+    \toprule
+    \textbf{Offline Method} & \textbf{Nom.\ Fill} & \textbf{Actual Fill} & \textbf{Height} & \textbf{Boxes} & \textbf{Bridged} $\uparrow$ & \textbf{Towers} $\downarrow$ \\
+    \midrule
+    Arrival order (FIFO) & 55.9\% & 49.7\% & 1.35 m & 84 & 11.6\% & 47.4\% \\
+    Greedy, planar density & 60.2\% & 53.5\% & 1.35 m & 82 & 24.5\% & 43.8\% \\
+    Greedy, weight / volume & 73.9 / 84.2\% & 65.7 / 75.4\% & 1.35 / 1.34 m & 45 / 44 & 11.6 / 18.0\% & 62.0 / 60.0\% \\
+    Simulated Annealing (SA) & 89.2\% & 79.3\% & 1.35 m & 80 & 19.3\% & 48.5\% \\
+    Genetic Algorithm (GA) & 95.1\% & 84.5\% & 1.35 m & 71 & 23.0\% & 45.8\% \\
+    Layer builder (no interlock) & 95.1\% & \textbf{86.5\%} & 1.32 m & 66 & 25.0\% & 55.2\% \\
+    \textbf{Interlocked layers (custom)} & \textbf{95.3\%} & 85.4\% & 1.34 m & \textbf{73} & \textbf{86.4\%} & \textbf{0.9\%} \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\subsection{Real-Time Packing: RL vs.\ Rules, Lookahead, and Reach Limits}
+Fig.~\ref{fig:rl_comp} and Table~\ref{tab:catalog} summarize the real-time benchmark across 30 held-out 220-box catalog orders ($K=4$ buffer tables).
+
+Giving the non-RL 2-step heuristic beam search the same 3-box preview lifts fill over Brick ($55.9\%$ vs.\ $52.0\%$ on the UR10e; $63.2\%$ vs.\ $56.5\%$ on the gantry). Even so, 1-step Transformer RL beats that beam by $+8.0$ percentage points on the UR10e ($63.9\%$ vs.\ $55.9\%$) and $+11.5$ points on the gantry ($74.7\%$ vs.\ $63.2\%$). That margin shows the Transformer learned longer-horizon packing value beyond 2-step lookahead.
+
+Against the rules, part of RL's initial fill lead came from its extra right-aligned anchors. Given the same anchors, Flat reaches $64.9\%$ on the UR10e and $75.8\%$ on the gantry. That ties RL within sampling noise (paired difference $-1.1 \pm 1.7$ and $-1.1 \pm 1.8$ points). RL's real advantage at that fill level is stack quality: $16.5\%$ and $16.8\%$ towers versus Flat's $34.6\%$ and $39.6\%$. Interlock with RL's anchors matches RL's overall towers and bridging on the UR10e ($16.9\%$ and $38.1\%$), but gives up $14.0$ points of fill. Both RL and Flat use the soft overflow margin ($1.32$--$1.35\text{ m}$ mean height), giving actual-height fills of $58.2\%$ (UR10e) and $67.2\%$ (gantry) for RL.
+
+Upper-half interlocking ($z \ge 0.60\text{ m}$) shows the clearest gap between RL and the rules. In the top half of the stack, simple rules fall back into columns. RL reaches $36.7\%$ bridging on the UR10e ($2.2\times$ Brick's $16.9\%$) and $40.0\%$ on the gantry ($2.0\times$ Brick's $20.0\%$). It also holds upper-half towers to $26.4\%$ and $25.3\%$, compared with $43\%$--$62\%$ across default-anchor rules (including Greedy at $61.9\%$). Giving the rules RL's anchors does not close that gap. Their upper-half bridging stays between $10\%$ and $21\%$, so RL keeps at least $1.8\times$ the best rule's bridging.
+
+Comparing the UR10e against the reach-free gantry under the same RL policy shows a $10.8$-point fill penalty ($74.7\%$ vs.\ $63.9\%$, or $+9.3$ upper-half boxes). That loss comes directly from the UR10e's tool-down reach dome and forearm clearance.
+
+A separate 5-order buffer sweep confirms that buffer count $K$ strongly controls fill when boxes cannot be rejected~\cite{puche2022buffer}. UR10e RL fill climbs from $33.5\%$ at $K=0$, to $42.3\%$ at $K=1$, $53.1\%$ at $K=2$, and $63.6\%$ at $K=4$, while holding $38\%$--$43\%$ bridging and the lowest tower rate at every buffer size. Because RL was trained only at $K=4$, however, default-anchor Flat fills more at $K=0$ ($40.9\%$ vs.\ $33.5\%$) and $K=2$ ($56.4\%$ vs.\ $53.1\%$).
+
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=0.92\textwidth]{figures/v2_rl_comparison.png}
+  \caption{Catalog packing benchmark across 30 held-out 220-box orders ($K=4$, $1.20\text{ m}+0.15\text{ m}$ cap; error bars show $\pm 1$ standard error). \textbf{A:} Nominal volume utilization comparing the UR10e arm against a reach-free top-down gantry. \textbf{B:} Upper-half ($z \ge 0.60\text{ m}$) seam bridging (bars, higher is better) and unbridged tower share (dashed lines, lower is better).}
+  \label{fig:rl_comp}
+\end{figure*}
+
+\begin{table*}[!t]
+  \centering
+  \caption{Real-Time Catalog Packing Performance (30 Held-Out 220-Box Orders, $K=4$) Alongside the Offline Upper Bound ($5\times250$ Orders)}
+  \label{tab:catalog}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{Y r r r r r}
+    \toprule
+    \textbf{Method} & \textbf{Nom.\ Fill} & \textbf{Height} & \textbf{Bridged} $\uparrow$ & \textbf{Towers} $\downarrow$ & \textbf{Upper Br.} $\uparrow$ \\
+    \midrule
+    Offline Interlocked Layers ($5\times250$ orders) & 95.3\% & 1.34 m & 86.4\% & 0.9\% & --- \\
+    UR10e: Flat / Brick Rules (default anchors) & 61.2 / 52.0\% & 1.30 / 1.24 m & 20.4 / 28.5\% & 41.4 / 29.3\% & 12.6 / 16.9\% \\
+    UR10e: Flat / Brick with RL's anchors & \textbf{64.9} / 52.6\% & 1.33 / 1.23 m & 23.5 / 32.6\% & 34.6 / 23.8\% & 14.1 / 20.5\% \\
+    UR10e: 2-Step Heuristic Beam (no RL) & 55.9\% & 1.26 m & 35.4\% & 19.5\% & 21.8\% \\
+    \textbf{UR10e: Transformer RL (default)} & 63.9\% & 1.32 m & \textbf{38.0\%} & \textbf{16.5\%} & \textbf{36.7\%} \\
+    Gantry: Flat / Brick with RL's anchors & \textbf{75.8} / 57.1\% & 1.35 / 1.24 m & 23.0 / 34.0\% & 39.6 / 26.3\% & 15.2 / 17.1\% \\
+    Gantry: 2-Step Heuristic Beam (no RL) & 63.2\% & 1.30 m & 35.2\% & 25.9\% & 24.5\% \\
+    \textbf{Gantry: Transformer RL (no arm limits)} & 74.7\% & 1.33 m & \textbf{43.7\%} & \textbf{16.8\%} & \textbf{40.0\%} \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\subsection{Generalization to Unseen Box Sizes and Beam-Search Trade-Off}
+Fig.~\ref{fig:seed1000} gives an illustrative single-episode comparison in full-physics MuJoCo (Seed~1000, all 9 modular sizes, noisy cameras, UR10e IK). RL packs 80 boxes ($64.8\%$ fill, $46.2\%$ bridged, $10.8\%$ towers), while Brick packs 73 boxes ($54.5\%$ fill, $25.5\%$ bridged, $29.1\%$ towers).
+
+Table~\ref{tab:ood} tests zero-shot generalization on the 2 held-out unseen footprints ($40\times20$ and $30\times15\text{ cm}$) and on continuous random sizes (300-box orders), alongside RL-guided beam search at search depths $D=2$ and $D=3$. On the 2 unseen footprints, 1-step RL keeps $3.2\times$ Brick's upper-half bridging on the UR10e ($40.7\%$ vs.\ $12.6\%$) and $4.3\times$ on the gantry ($45.6\%$ vs.\ $10.5\%$). Its tower share stays at $35.0\%$--$39.1\%$, lowest except for Interlock with RL's anchors ($35.4\%$--$36.4\%$, at $4$--$6$ points less fill). Flat reaches higher unseen-size fill ($+8.4$ to $+13.2$ points with default anchors; $+6.1$ to $+12.9$ points with RL's anchors), but only with $74\%$--$80\%$ towers. On continuous random sizes, Flat leads RL by $+5.6$ points on the UR10e ($45.7\%$ vs.\ $40.1\%$, or $48.7\%$ with RL's anchors) and $+4.6$ points on the gantry ($53.1\%$ vs.\ $48.5\%$, or $55.6\%$ with RL's anchors). Flat tower rates drop to $33\%$--$41\%$ on random sizes because mismatched footprints rarely repeat identical columns. All policies fall below $6\%$ upper-half bridging on random boxes.
+
+Adding a 2-step RL-guided beam ($D=2$) raises unseen-size fill by $+3.2$ points on the UR10e ($57.8\%$ vs.\ $54.6\%$). However, it lowers trained-size fill by $-2.9$ points on the UR10e ($61.0\%$) and $-6.2$ points on the gantry ($68.5\%$). On the paired 10-order subset (seeds 0--9) used for 3-step RL beam ($D=3$), 1-step RL averages $60.8\%$ on the UR10e and $76.4\%$ on the gantry. On those same 10 orders, 3-step RL beam edges ahead by $+0.7$ points on the UR10e ($61.5\%$) while dropping $-6.1$ points on the gantry ($70.4\%$). Expanding a search tree and picking the highest-scoring branch tends to chase noisy PPO critic estimates on states the policy rarely saw during training, so 1-step RL stays the default.
+
+\begin{figure*}[!t]
+  \centering
+  \subfloat[UR10e Transformer RL: 80 boxes, $64.8\%$ fill, $46.2\%$ bridged, $10.8\%$ towers.]{%
+    \includegraphics[width=0.45\textwidth]{figures/v2_ur10e_rl_seed1000.png}%
+  }\hfill
+  \subfloat[UR10e Brick rule: 73 boxes, $54.5\%$ fill, $25.5\%$ bridged, $29.1\%$ towers.]{%
+    \includegraphics[width=0.45\textwidth]{figures/v2_ur10e_brick_seed1000.png}%
+  }
+  \caption{Illustrative single-episode full-physics MuJoCo renders on Seed~1000 (all 9 modular sizes, noisy depth cameras, UR10e IK).}
+  \label{fig:seed1000}
+\end{figure*}
+
+\begin{table*}[!t]
+  \centering
+  \caption{Generalization Across Trained Sizes, 2 Held-Out Unseen Sizes, and Continuous Random Sizes, Plus RL Beam-Search Depth Comparison (UR10e, 30 Orders, $K=4$; 3-Step RL Beam Delta Paired Against 1-Step RL on the Same 10 Orders, $60.8\%$)}
+  \label{tab:ood}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{Y r r r r}
+    \toprule
+    \textbf{UR10e Policy} & \textbf{Trained Fill} & \textbf{Unseen Fill} & \textbf{Unseen Upper Br.} $\uparrow$ & \textbf{Random Fill} \\
+    \midrule
+    Flat rule (no preview) & 61.2\% & \textbf{63.0\%} (76\% tow.) & 11.9\% & 45.7\% \\
+    Flat rule with RL's anchors (no preview) & \textbf{64.9\%} & 60.7\% (74\% tow.) & 12.6\% & \textbf{48.7\%} \\
+    Brick rule (no preview) & 52.0\% & 53.1\% & 12.6\% & 34.2\% \\
+    Heuristic Beam ($D=2$, no RL) & 55.9\% & 50.8\% & 25.0\% & --- \\
+    \textbf{Transformer RL (1-step default)} & 63.9\% & 54.6\% & \textbf{40.7\%} (3.2$\times$) & 40.1\% \\
+    Transformer RL + Beam ($D=2$) & 61.0\% ($-2.9$) & 57.8\% ($+3.2$) & 43.9\% & --- \\
+    Transformer RL + Beam ($D=3$, $n=10$) & 61.5\% ($+0.7$ vs.\ $n{=}10$) & --- & --- & --- \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\subsection{Dynamic Shake-Table Stability and Full-Physics Validation}
+To test whether geometric seam bridging carries over into physical load stability, a standalone MuJoCo shake test was run across 150 unwrapped stacks (15 orders $\times$ 5 policies $\times$ 2 cells, using the 7 training sizes). Each finished pallet spawns as free rigid bodies with cardboard-on-cardboard friction coefficient $\mu = 0.50$, settles under normal gravity, and accelerates laterally along a smooth $0 \to 0.50\,g$ circular ramp over $5\text{ s}$ (where $g$ is gravitational acceleration).
+
+Fig.~\ref{fig:shake} and Table~\ref{tab:shake} show the physical effect of interlocking. Un-interlocked Flat stacks lose $1.4$--$2.5$ boxes under static gravity alone (first-box failure at $0.09$--$0.10\,g$) and shed $39.9\%$--$44.7\%$ of boxes by $0.50\,g$. Transformer RL packs more volume and taller stacks than Flat while tripling first-box survival acceleration ($0.28\,g$), holding $0.41$--$0.42\,g$ before $10\%$ collapse, and cutting fallen boxes to $27.7\%$--$29.7\%$. The Interlock rule drops slightly fewer boxes on the UR10e ($23.0\%$ vs.\ RL $27.7\%$) because it stops $12.4$ points shorter ($49.6\%$ vs.\ $62.0\%$ fill).
+
+In full-physics MuJoCo pick-and-place validation, 9 planners were tested across $3 \times 180$-box orders each at the $1.20\text{ m}$ cap (27 episodes total). Three episodes crashed with unhandled IK drop-pose errors: \texttt{predefined/interlock} seed 3 (box 149), \texttt{predefined/layers} seed 1 (box 46), and \texttt{realtime/greedy} seed 1 (box 63). Ten of the 27 episodes finished crash-free with zero collisions. Flat and Brick completed all 6/6 runs cleanly with $0$ collisions and $0.41$--$0.44\text{ mm}$ mean horizontal XY error (including vertical height error raises that to $0.8$--$0.9\text{ mm}$ in a 6-episode check). Real-time Interlock finished 2/3 runs cleanly (1 collision on seed 2). By contrast, taller dense stacks above $1.0\text{ m}$ clipped nearby boxes near the outer reach because the clearance map checks only the final $30\text{ cm}$ vertical descent without the carried box's volume. Real-time RL had 1 clean run ($0.42\text{ mm}$ error) and 2 colliding runs ($52$ and $182$ contact steps; max XY error $69.4$ and $130.6\text{ mm}$). Across its 3 runs, RL averaged $1.54\text{ mm}$ error and $60.8\%$ physics fill versus $66.9\%$ fast-sim fill. Offline GA collided on all 3 seeds ($11$--$174$ steps, max error up to $308.8\text{ mm}$), while offline layers and volume hit up to $142$ and $46$ collisions (max error $65.7$ and $108.9\text{ mm}$).
+
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=0.90\textwidth]{figures/shake_stability.png}\par\vspace{3pt}
+  \subfloat[Flat (Seed~1000, $65.9\%$ fill): 30/80 failed ($37.5\%$).]{%
+    \includegraphics[height=3.4cm,keepaspectratio]{figures/shake_flat_seed1000.png}%
+  }\hspace{2.5em}
+  \subfloat[RL (Seed~1000, $46.5\%$ fill): 8/65 failed ($12.3\%$, max tilt $53.1^\circ$).]{%
+    \includegraphics[height=3.4cm,keepaspectratio]{figures/shake_rl_seed1000.png}%
+  }
+  \caption{Dynamic MuJoCo shake-table evaluation ($0 \to 0.50\,g$, friction $\mu = 0.50$, 150 unwrapped stacks) and Seed~1000 aftermath renders (failed boxes highlighted in red; note Seed~1000 is RL's sparsest and highest-survival seed out of 15, while Flat packed $19.4$ points fuller on this order).}
+  \label{fig:shake}
+\end{figure*}
+
+\begin{table*}[!t]
+  \centering
+  \caption{Dynamic Shake-Table Survival Across 150 Unwrapped Stacks (15 Orders $\times$ 5 Policies $\times$ 2 Cells)}
+  \label{tab:shake}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{Y r r r r r r}
+    \toprule
+    \textbf{Cell \& Policy} & \textbf{Fill} & \textbf{Height} & \textbf{Static Fell} $\downarrow$ & \textbf{1st Fail ($g$)} $\uparrow$ & \textbf{10\% Collapse} $\uparrow$ & \textbf{Fallen @ 0.5$g$} $\downarrow$ \\
+    \midrule
+    UR10e Flat & 60.7\% & 1.30 m & 2.47 & 0.096 g & 0.323 g & 39.9\% \\
+    UR10e Brick / Interlock & 48.1 / 49.6\% & 1.20 / 1.21 m & 0.13 / 0.13 & 0.289 / 0.287 g & 0.432 / 0.422 g & 26.0 / 23.0\% \\
+    UR10e Beam ($D=2$, no RL) & 53.8\% & 1.23 m & \textbf{0.00} & \textbf{0.305 g} & 0.428 g & 26.6\% \\
+    \textbf{UR10e Transformer RL} & \textbf{62.0\%} & \textbf{1.33 m} & 0.07 & 0.284 g & 0.415 g & 27.7\% \\
+    \midrule
+    Gantry Flat & 69.7\% & 1.33 m & 1.40 & 0.090 g & 0.348 g & 44.7\% \\
+    Gantry Brick / Interlock & 53.7 / 53.4\% & 1.22 / 1.23 m & 0.27 / 0.53 & 0.277 / 0.256 g & 0.418 / 0.426 g & 27.1 / 25.8\% \\
+    Gantry Beam ($D=2$, no RL) & 62.2\% & 1.31 m & 0.93 & 0.255 g & 0.378 g & 29.8\% \\
+    \textbf{Gantry Transformer RL} & \textbf{75.8\%} & \textbf{1.32 m} & 0.40 & \textbf{0.283 g} & \textbf{0.415 g} & 29.7\% \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\subsection{Predictive Maintenance Results}
+Fig.~\ref{fig:pdm} shows held-out wear regression and anomaly detection on test robots 7, 8, and 9. Gradient Boosting estimates continuous wear $w$ to $0.09$--$0.11$ MAE (robots 7--9: $0.113$, $0.094$, and $0.098$) and triggers maintenance calls ($w \ge 0.7$) 7--11 cycles before end-of-life. Predictions rely most heavily on peak elbow torque ($38.7\%$ feature importance), peak shoulder torque ($12.3\%$), payload ($8.3\%$), and shoulder temperature rise ($7.1\%$).
+
+The unsupervised Mahalanobis detector (\texttt{EllipticEnvelope}) first warns 27--33 cycles before failure ($w = 0.31$--$0.36$) on all 3 held-out robots. An earlier version raised false alarms on robot 9 across cycles 4--9 because its first box weighed $7.4\text{ kg}$ and the thermal model set the robot's starting temperature from that single cycle alone. Averaging motor temperature over the cycles seen so far removed the false alarm. Because robot 9 exposed that bug, it is no longer an independent test of the thermal fix. To test the fix independently, the closed loop was run on 12 new box orders at each of three constant wear levels (36 runs total, $0.8\text{ m}$ cap, $K=4$ greedy). The monitor slowed all 12 worn robots ($w = 0.9$) from $2.0$ to $1.2\text{ rad/s}$ after 8--14 cycles and slowed none of the healthy ($w = 0$) or half-worn ($w = 0.5$) ones. It still underestimates heavy wear, reading $w = 0.9$ as $0.67$ on average.
+
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=0.92\textwidth]{figures/pdm_wear.png}
+  \caption{Held-out predictive maintenance evaluation on test robots 7, 8, and 9 (80 cycles each, collision cycles left out). \textbf{A:} Gradient Boosting wear regression against true wear curves. \textbf{B:} Payload- and duration-corrected Mahalanobis anomaly score ($-d_M^2$, 5-cycle median; alarm triggered below the dashed orange threshold).}
+  \label{fig:pdm}
+\end{figure*}
+
+% =============================================================================
+% IV. CONCLUSION AND FUTURE WORK
+% =============================================================================
+\section{Conclusion and Future Work}
+
+\subsection{Main Findings}
+This project built a Python and MuJoCo adaptive palletizing cell comparing heuristics, offline optimizers, lookahead search, and RL under shared physical constraints. Across these runs, model structure mattered far more than parameter count. A $59\text{k}$-parameter Transformer ($58{,}674$ parameters) with shared weights and self-attention beat 2-step heuristic beam search by $+8.0$ percentage points on the UR10e ($63.9\%$ nominal fill) and $+11.5$ points on the gantry ($74.7\%$). A $12.6\times$ larger fully connected network failed to beat simple rules even after $1.5\text{M}$ steps. Given the same candidate anchors, Flat ties RL on fill, but RL cuts overall towers roughly in half.
+
+Volume-scaled structural reward shaping carried over into physical stability. RL roughly doubled upper-half ($z \ge 0.60\text{ m}$) bridging over default Brick ($2.0\times$--$2.2\times$ on trained sizes and $3.2\times$--$4.3\times$ on unseen sizes), keeping at least $1.8\times$ any rule even with equal anchors. In MuJoCo shake tests, those bridged stacks tripled first-box survival acceleration ($0.28\,g$). Comparing the UR10e against a top-down gantry showed a $10.8$-point fill penalty from the UR10e's tool-down reach dome and forearm clearance. Core sensing, kinematics, re-planning, stability checks, and predictive maintenance are covered by 13 passing automated \texttt{pytest} tests.
+
+\subsection{Limitations and Future Work}
+Four limitations in these experiments point to direct next steps. First, although Flat and Brick finished 6/6 full-physics $1.20\text{ m}$ runs cleanly, denser RL and GA stacks above $1.0\text{ m}$ logged repeated collisions near the outer reach, and 3 of 27 validation runs stopped on unhandled IK drop-pose errors. Checking the carried box's swept approach path (with graceful IK fallback) or using a longer-reach arm such as a UR20 would address this gap. Second, rigid simulated boxes with $1.5\text{ mm}$ depth noise create millimeter height steps that real corrugated cardboard compresses away. Adding cardboard compliance and transferring trajectories to URSim or a physical RGB-D UR10e cell via \texttt{ur\_rtde} is the main hardware step.
+
+Third, the current RL policy considers geometry alone, omitting box mass and top-load crush limits. I also have not trained a $0$-box preview model to measure how much the 3-box preview contributes. Adding mass and crush penalties alongside a $0$-preview control run would close both gaps. Finally, extending shake testing into live friction stacking, fixing the heavy-wear underestimate ($0.67$ vs.\ $0.90$), and testing predictive maintenance on more than 3 held-out robots would make maintenance calls more reliable.
+
+% =============================================================================
+% V. LINK TO CODE
+% =============================================================================
+\section{Link to Code}
+The full Python and MuJoCo codebase, trained models, evaluation CSVs, automated test suite (13 passing \texttt{pytest} tests), and plotting scripts are summarized in Table~\ref{tab:code}. The interactive Colab walkthrough is hosted at \url{\ColabURL}, and the full project repository is available at \url{\GitHubURL}. Because the interactive rigid-body MuJoCo viewer and multi-core RL training run locally in Python 3.12, the Colab notebook provides a headless walkthrough for evaluating the shipped models, reproducing summary tables and figures, and running the predictive maintenance pipeline.
+
+\begin{table*}[!t]
+  \centering
+  \caption{Project Code Structure and Reproduction Commands}
+  \label{tab:code}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{l Y}
+    \toprule
+    \textbf{Module / Script} & \textbf{Purpose \& Key Command} \\
+    \midrule
+    \texttt{palletizer/boxes.py}, \texttt{pallet.py}, \texttt{reach.py} & ISO 3394-inspired modular catalog generator, $1\text{ cm}$ heightmap, $\ge 80\%$ support and center-balance checks, precomputed $5\text{ cm}$ UR10e vertical-descent clearance map. \\
+    \texttt{palletizer/scene.py}, \texttt{robot.py}, \texttt{sim.py}, \texttt{sensing.py} & MuJoCo UR10e and gantry cells, damped-least-squares IK, simulated suction gripper, noisy depth cameras, touch scale, combined memory-and-camera heightmap. \\
+    \texttt{palletizer/optimizers.py}, \texttt{cell.py}, \texttt{rl\_env.py} & Offline layer/GA/SA planners, real-time rules (with optional \texttt{right\_align}), MaskablePPO Transformer scorer, opt-in beam search. \\
+    \texttt{palletizer/stability.py}, \texttt{maintenance.py} & Dynamic $0 \to 0.50\,g$ shake-table validator; Gradient Boosting wear regressor and Mahalanobis anomaly detector. \\
+    \texttt{scripts/train\_rl.py}, \texttt{benchmark.py}, \texttt{bench\_beam.py}, \texttt{validate\_cell.py}, \texttt{run\_cell.py} & Train/evaluate RL (defaults \texttt{-{}-steps 450000 -{}-w-over 1.8}; add \texttt{-{}-gantry} or \texttt{-{}-eval-only}), benchmark offline/buffer modes and beam search, run 27 full-physics episodes, and launch interactive MuJoCo or snapshot renders (\texttt{-{}-viewer}, \texttt{-{}-snapshot}). \\
+    \texttt{scripts/shake\_test.py}, \texttt{pdm\_experiment.py}, \texttt{plot\_v2\_results.py} & Run 150-stack shake benchmark (\texttt{-{}-bench -{}-seeds 15}), run PdM training/closed-loop evaluation (writes \texttt{results/pdm\_wear.png} and \texttt{pdm\_loop.csv}), and regenerate comparison plots (\texttt{docs/figures/v2\_rl\_comparison.png}, \texttt{docs/figures/shake\_stability.png}). \\
+    \texttt{tests/} & 13 automated unit and integration tests (\texttt{python -m pytest}) covering sensing, IK, re-planning, RL, PdM, and stability. \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+% =============================================================================
+% REFERENCES (STRICT IEEE FORMAT VIA IEEEtran)
+% =============================================================================
+\IEEEtriggeratref{6}
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

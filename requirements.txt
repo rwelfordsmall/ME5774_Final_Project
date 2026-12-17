@@ -1,0 +1,14 @@
+# pinned: Windows Smart App Control blocks very new MuJoCo builds; 3.3.7 loads reliably
+mujoco==3.3.7
+# pinned: models/*.zip are pickled, and rl_env.CandidateScorerPolicy overrides private SB3 _build()
+numpy==2.5.5
+gymnasium==1.4.0
+stable-baselines3==2.9.2
+sb3-contrib==2.9.2
+pandas>=2.1
+matplotlib>=3.8
+opencv-python-headless>=4.9
+scikit-learn>=1.4
+joblib>=1.3
+pymoo>=0.6.1
+pytest>=8.0
